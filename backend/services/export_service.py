@@ -8,6 +8,7 @@ from typing import Any, Iterable
 import xlsxwriter
 
 from backend.database import get_connection
+from backend.services.inspector import result_status
 
 
 COLUMNS = [
@@ -16,13 +17,15 @@ COLUMNS = [
     ("번호", "number"),
     ("성명", "student_name"),
     ("영역", "area"),
-    ("위반", "violation_label"),
+    ("판정", "violation_label"),
     ("카테고리", "category"),
     ("사유", "reason"),
     ("근거(위반 발췌)", "evidence"),
     ("수정 제안", "suggested_text"),
     ("처리시각", "processed_at"),
 ]
+
+STATUS_LABEL = {"violation": "위반", "normal": "정상", "error": "검토오류"}
 
 AREA_LABEL = {
     "subject_details": "세부능력및특기사항",
@@ -49,7 +52,12 @@ def _fetch_results(inspection_id: int) -> tuple[dict[str, Any], list[dict[str, A
             ORDER BY r.violation DESC, s.grade, s.class_no, s.number, r.area""",
             (inspection_id,),
         ).fetchall()
-        return meta, [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["status"] = result_status(d.get("violation"), d.get("category"))
+            out.append(d)
+        return meta, out
     finally:
         conn.close()
 
@@ -65,9 +73,9 @@ def _write_table(ws, rows: Iterable[dict[str, Any]], formats: dict[str, Any]) ->
 
     r_idx = 1
     for row in rows:
-        is_violation = bool(row.get("violation"))
-        cell_fmt = formats["violation"] if is_violation else formats["normal"]
-        row["violation_label"] = "위반" if is_violation else "정상"
+        status = row.get("status") or "normal"
+        cell_fmt = formats.get(status, formats["normal"])
+        row["violation_label"] = STATUS_LABEL.get(status, status)
         row["area"] = AREA_LABEL.get(row.get("area"), row.get("area", ""))
         for col, (_label, key) in enumerate(COLUMNS):
             ws.write(r_idx, col, row.get(key) if row.get(key) is not None else "", cell_fmt)
@@ -79,15 +87,10 @@ def export_inspection(inspection_id: int, filter_mode: str = "all") -> tuple[byt
     """Excel 바이트와 권장 파일명을 반환."""
     meta, all_rows = _fetch_results(inspection_id)
 
-    violations = [r for r in all_rows if r.get("violation")]
-    normals = [r for r in all_rows if not r.get("violation")]
-
-    if filter_mode == "violations":
-        target_all = violations
-    elif filter_mode == "normals":
-        target_all = normals
-    else:
-        target_all = all_rows
+    # 검토오류(점검하지 못한 기록)는 위반·정상 어느 시트에도 넣지 않는다.
+    violations = [r for r in all_rows if r["status"] == "violation"]
+    normals = [r for r in all_rows if r["status"] == "normal"]
+    errors = [r for r in all_rows if r["status"] == "error"]
 
     buf = BytesIO()
     wb = xlsxwriter.Workbook(buf, {"in_memory": True})
@@ -95,6 +98,7 @@ def export_inspection(inspection_id: int, filter_mode: str = "all") -> tuple[byt
         "header": wb.add_format({"bold": True, "bg_color": "#E8EDF7", "border": 1, "align": "center"}),
         "violation": wb.add_format({"font_color": "#C62828", "text_wrap": True, "valign": "top"}),
         "normal": wb.add_format({"font_color": "#424242", "text_wrap": True, "valign": "top"}),
+        "error": wb.add_format({"font_color": "#8D6E00", "text_wrap": True, "valign": "top"}),
         "label": wb.add_format({"bold": True, "bg_color": "#F5F5F5"}),
     }
 
@@ -105,12 +109,14 @@ def export_inspection(inspection_id: int, filter_mode: str = "all") -> tuple[byt
     ws.write(0, 0, "점검 ID", formats["label"]); ws.write(0, 1, meta["id"])
     ws.write(1, 0, "시작 시각", formats["label"]); ws.write(1, 1, meta["started_at"])
     ws.write(2, 0, "완료 시각", formats["label"]); ws.write(2, 1, meta["completed_at"] or "")
-    ws.write(3, 0, "상태", formats["label"]); ws.write(3, 1, meta["status"])
+    status_ko = {"done": "완료", "partial": "일부 완료", "error": "오류", "cancelled": "취소", "running": "진행중"}
+    ws.write(3, 0, "상태", formats["label"]); ws.write(3, 1, status_ko.get(meta["status"], meta["status"]))
     ws.write(4, 0, "모델", formats["label"]); ws.write(4, 1, meta["model"])
     ws.write(5, 0, "배치 크기", formats["label"]); ws.write(5, 1, meta["batch_size"])
     ws.write(6, 0, "전체 레코드", formats["label"]); ws.write(6, 1, len(all_rows))
     ws.write(7, 0, "위반", formats["label"]); ws.write(7, 1, len(violations))
     ws.write(8, 0, "정상", formats["label"]); ws.write(8, 1, len(normals))
+    ws.write(9, 0, "검토오류(점검 못 함)", formats["label"]); ws.write(9, 1, len(errors))
 
     # 2) 위반
     ws = wb.add_worksheet("위반")
@@ -123,6 +129,11 @@ def export_inspection(inspection_id: int, filter_mode: str = "all") -> tuple[byt
     # 4) 전체 (필터 무관하게 항상 전체 레코드)
     ws = wb.add_worksheet("전체")
     _write_table(ws, all_rows, formats)
+
+    # 5) 검토오류 — 있을 때만 (다시 점검해야 할 기록)
+    if errors:
+        ws = wb.add_worksheet("검토오류")
+        _write_table(ws, errors, formats)
 
     wb.close()
     data = buf.getvalue()
