@@ -415,7 +415,7 @@ async function buildDatabase() {
 
   try {
     const res = await api('POST', API.DB_BUILD, { file_ids: fileIds });
-    showToast('DB 구축 완료', 'success');
+    if (!(res.warnings && res.warnings.length)) showToast('DB 구축 완료', 'success');
     resultBox.hidden = false;
     const perArea = res.records_per_area || {};
     const parts = AREA_DEFS.map(d => {
@@ -423,10 +423,21 @@ async function buildDatabase() {
       const n = perArea[k] || 0;
       return `${d.short} ${n.toLocaleString()}건`;
     });
+    const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+    const warnHtml = warnings.length
+      ? `<ul class="db-build-warnings">${warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('')}</ul>`
+      : '';
     resultBox.innerHTML = `
       <strong>DB 구축 완료</strong> — 학생 ${(res.students || 0).toLocaleString()}명
       <div style="margin-top:6px;font-size:var(--text-xs);color:var(--text-2);">${parts.join(' · ')}</div>
+      ${warnHtml}
     `;
+    if (warnings.length) {
+      showToast(`DB 구축 완료 — 확인할 점 ${warnings.length}건이 있습니다.`, 'info', 5000);
+    }
+    // 서버는 구축 뒤 업로드 임시파일을 지우므로 화면의 업로드 상태도 비운다.
+    state.uploadedFiles = {};
+    renderUploadCards();
     await refreshDbStatus();
     // 학생 조회 탭 캐시 리셋
     state.students = [];
@@ -759,13 +770,8 @@ function populateModelSelect() {
     return;
   }
   sel.disabled = false;
-  // Gemini API는 "models/gemini-2.5-flash-..." 형태로 반환하므로 부분 문자열로 비교
-  const preferredKeywords = ['gemini-2.5-flash-preview', 'gemini-3.5-flash-lite', 'gemini-2.5-pro', 'gemini-2.0-flash'];
-  const isPreferred = (m) => preferredKeywords.some(kw => m.includes(kw));
-  const ordered = [
-    ...state.availableModels.filter(m => isPreferred(m)),
-    ...state.availableModels.filter(m => !isPreferred(m)),
-  ];
+  // 서버가 권장 모델(gemini-3.5-flash-lite)을 맨 앞에 두어 보낸다. 그 순서를 그대로 쓴다.
+  const ordered = [...state.availableModels];
   ordered.forEach((m, i) => {
     const opt = document.createElement('option');
     opt.value = m;
@@ -870,7 +876,10 @@ async function startInspection() {
   setProgress(0, 0);
   setProgressStatus('시작 중…');
   $('#progress-current').textContent = '';
-  $('#progress-fill').classList.remove('is-done');
+  $('#progress-fill').classList.remove('is-done', 'is-warn');
+  setProgressAlert(null);
+  state.liveErrors = 0;
+  state.lastInspectError = null;
 
   const startBtn = $('#btn-inspect-start');
   const cancelBtn = $('#btn-inspect-cancel');
@@ -904,6 +913,7 @@ function openInspectionStream(inspectionId) {
     try {
       const d = JSON.parse(ev.data);
       setProgress(d.processed, d.total);
+      if (d.errors) state.liveErrors = d.errors;
       const parts = [];
       if (d.current_student) {
         const areaShort = d.current_area && AREA_BY_KEY[d.current_area] ? AREA_BY_KEY[d.current_area].short : (d.current_area || '');
@@ -912,6 +922,7 @@ function openInspectionStream(inspectionId) {
       if (d.eta_sec !== null && d.eta_sec !== undefined && d.processed < d.total) {
         parts.push(`남은 시간: 약 ${formatDuration(d.eta_sec)}`);
       }
+      if (d.errors) parts.push(`점검 못 함 ${d.errors.toLocaleString()}건`);
       if (parts.length) {
         $('#progress-current').textContent = parts.join(' · ');
       }
@@ -922,7 +933,9 @@ function openInspectionStream(inspectionId) {
     try {
       const r = JSON.parse(ev.data);
       state.inspectionResults.push(r);
-      if (r.violation) {
+      if (r.status === 'error') {
+        $('#progress-fill').classList.add('is-warn');
+      } else if (r.violation) {
         state.liveViolations += 1;
         appendLiveResultRow(r);
       }
@@ -943,12 +956,15 @@ function openInspectionStream(inspectionId) {
   es.addEventListener('error', (ev) => {
     // 서버 커스텀 error 이벤트 or 네트워크 오류
     if (ev && ev.data) {
-      try {
-        const err = JSON.parse(ev.data);
-        showToast(err.message || '점검 중 오류가 발생했습니다.', 'error');
-      } catch {
-        showToast('점검 중 오류가 발생했습니다.', 'error');
-      }
+      let err = {};
+      try { err = JSON.parse(ev.data) || {}; } catch { /* 형식 오류 */ }
+      const msg = err.message || '점검 중 오류가 발생했습니다.';
+      state.lastInspectError = msg;
+      // 토스트는 곧 사라지므로 진행 카드에도 남긴다.
+      const failed = err.failed ? ` (이번 묶음 ${err.failed}건은 '검토오류'로 기록)` : '';
+      setProgressAlert(err.fatal ? `점검을 멈췄습니다 — ${msg}` : `${msg}${failed}`, !!err.fatal);
+      if (err.fatal) setProgressStatus('점검 중단');
+      showToast(msg, 'error', 7000);
     } else {
       // 네트워크 레벨 오류: readyState로 구분
       if (es.readyState === EventSource.CLOSED) {
@@ -973,6 +989,15 @@ function setProgressStatus(s) {
   $('#progress-status').textContent = s;
 }
 
+function setProgressAlert(msg, fatal = false) {
+  const el = $('#progress-alert');
+  if (!el) return;
+  if (!msg) { el.hidden = true; el.textContent = ''; el.classList.remove('is-fatal'); return; }
+  el.textContent = msg;
+  el.classList.toggle('is-fatal', !!fatal);
+  el.hidden = false;
+}
+
 function appendLiveResultRow(r) {
   const tbody = $('#live-tbody');
   $('#live-empty').hidden = true;
@@ -992,13 +1017,34 @@ function appendLiveResultRow(r) {
 }
 
 function showInspectionSummary(d) {
-  setProgressStatus('검사 완료');
+  const status = d.status || 'done';
   const violations = d.total_violations || 0;
   const normals = d.total_normal || 0;
+  const errors = d.total_errors || 0;
+  const notProcessed = d.not_processed || 0;
   const duration = d.duration_sec || 0;
+  const title = status === 'done' ? '검사 완료'
+              : status === 'partial' ? '일부만 점검됨'
+              : status === 'cancelled' ? '검사 취소됨'
+              : '검사 실패';
+  setProgressStatus(title);
   const pc = $('#progress-current');
-  pc.innerHTML = `완료 — 위반 <strong style="color:var(--danger)">${violations}건</strong> / 정상 <strong>${normals}건</strong> / 소요 ${duration.toFixed(1)}초`;
-  showToast(`검사 완료: 위반 ${violations}건, 정상 ${normals}건`, 'success', 5000);
+  const extra = [];
+  if (errors) extra.push(`<strong style="color:var(--warning)">검토오류 ${errors}건</strong>`);
+  if (notProcessed) extra.push(`미점검 ${notProcessed}건`);
+  pc.innerHTML = `${escapeHtml(title)} — 위반 <strong style="color:var(--danger)">${violations}건</strong> / 정상 <strong>${normals}건</strong>${extra.length ? ' / ' + extra.join(' / ') : ''} / 소요 ${duration.toFixed(1)}초`;
+  if (errors || notProcessed) {
+    $('#progress-fill').classList.remove('is-done');
+    $('#progress-fill').classList.add('is-warn');
+    const reason = d.message || state.lastInspectError;
+    const why = reason ? `${reason} ` : '';
+    setProgressAlert(`${why}점검하지 못한 기록은 정상이 아닙니다. 결과 확인 탭의 '검토오류만'에서 확인한 뒤 다시 점검해 주세요.`, status === 'error');
+  }
+  if (status === 'done') {
+    showToast(`검사 완료: 위반 ${violations}건, 정상 ${normals}건`, 'success', 5000);
+  } else if (status !== 'cancelled') {
+    showToast(`${title}: 위반 ${violations}건, 정상 ${normals}건, 검토오류 ${errors}건`, 'error', 7000);
+  }
   // 결과 탭에서 해당 inspection을 표시하도록 id 기억
   if (d.inspection_id) {
     state.selectedInspectionId = d.inspection_id;
@@ -1067,10 +1113,12 @@ function renderInspectionSelect() {
     const opt = document.createElement('option');
     opt.value = String(i.id);
     const statusLabel = i.status === 'done' ? '완료'
+                     : i.status === 'partial' ? '일부 완료'
                      : i.status === 'running' ? '진행중'
                      : i.status === 'cancelled' ? '취소'
                      : i.status === 'error' ? '오류' : i.status;
-    opt.textContent = `#${i.id} · ${formatDateTime(i.started_at)} · ${i.model} · ${statusLabel} (위반 ${i.violations}/${i.total_records})`;
+    const errPart = i.errors ? ` · 검토오류 ${i.errors}` : '';
+    opt.textContent = `#${i.id} · ${formatDateTime(i.started_at)} · ${i.model} · ${statusLabel} (위반 ${i.violations}${errPart} / ${i.results ?? i.total_records}건)`;
     sel.appendChild(opt);
   });
   $('#btn-results-export').disabled = false;
@@ -1117,9 +1165,7 @@ function renderResults(rows) {
   rows.forEach((r) => {
     const tr = document.createElement('tr');
     const areaShort = AREA_BY_KEY[r.area] ? AREA_BY_KEY[r.area].short : r.area;
-    const violationCell = r.violation
-      ? `<span class="badge badge-violation">위반</span>`
-      : `<span class="badge badge-normal">정상</span>`;
+    const violationCell = resultBadge(r);
     tr.innerHTML = `
       <td>${escapeHtml(r.student_name)}</td>
       <td>${r.grade}-${r.class_no}-${r.number}</td>
@@ -1134,32 +1180,37 @@ function renderResults(rows) {
   $('#btn-results-export').disabled = false;
 }
 
+function resultStatus(r) {
+  if (r.status) return r.status;
+  if (r.category === '검토오류') return 'error';
+  return r.violation ? 'violation' : 'normal';
+}
+
+function resultBadge(r) {
+  const st = resultStatus(r);
+  if (st === 'violation') return '<span class="badge badge-violation">위반</span>';
+  if (st === 'error') return '<span class="badge badge-error" title="응답 누락·호출 실패로 점검하지 못했습니다">검토오류</span>';
+  return '<span class="badge badge-normal">정상</span>';
+}
+
 function renderResultSummary(inspectionId, rows) {
   const banner = $('#result-summary');
   const meta = state.inspectionHistory.find(i => i.id === inspectionId);
   if (!meta && !rows.length) { banner.hidden = true; return; }
 
-  let violations = 0;
-  let normals = 0;
-  (rows || []).forEach(r => { if (r.violation) violations += 1; else normals += 1; });
-
-  // 필터 중이라면 rows 기반 집계가 전체와 다를 수 있음 -> meta 우선 사용
-  if (meta) {
-    const totalRecords = meta.total_records || 0;
-    const violMeta = meta.violations || 0;
-    const normalsMeta = Math.max(0, totalRecords - violMeta);
-    $('#summary-violations').textContent = violMeta.toLocaleString();
-    $('#summary-normals').textContent = normalsMeta.toLocaleString();
-    $('#summary-total').textContent = totalRecords.toLocaleString();
-    $('#summary-model').textContent = meta.model || '-';
-    $('#summary-started').textContent = formatDateTime(meta.started_at);
-  } else {
-    $('#summary-violations').textContent = violations.toLocaleString();
-    $('#summary-normals').textContent = normals.toLocaleString();
-    $('#summary-total').textContent = (violations + normals).toLocaleString();
-    $('#summary-model').textContent = '-';
-    $('#summary-started').textContent = '-';
-  }
+  // 서버가 실제 결과 행으로 센 값(meta)을 우선 쓴다 — 필터 중에도 전체 기준.
+  const count = { violation: 0, normal: 0, error: 0 };
+  (rows || []).forEach(r => { count[resultStatus(r)] += 1; });
+  const v = meta ? (meta.violations || 0) : count.violation;
+  const n = meta ? (meta.normals || 0) : count.normal;
+  const e = meta ? (meta.errors || 0) : count.error;
+  $('#summary-violations').textContent = v.toLocaleString();
+  $('#summary-normals').textContent = n.toLocaleString();
+  $('#summary-errors').textContent = e.toLocaleString();
+  $('#summary-errors').closest('.summary-item').hidden = e === 0;
+  $('#summary-total').textContent = (v + n + e).toLocaleString();
+  $('#summary-model').textContent = meta ? (meta.model || '-') : '-';
+  $('#summary-started').textContent = meta ? formatDateTime(meta.started_at) : '-';
   banner.hidden = false;
 }
 
@@ -1176,7 +1227,7 @@ function openResultDetailModal(r) {
   wrapper.innerHTML = `
     <div class="detail-block">
       <h4>판정</h4>
-      <div>${r.violation ? '<span class="badge badge-violation">위반</span>' : '<span class="badge badge-normal">정상</span>'}
+      <div>${resultBadge(r)}
       ${r.category ? `<span class="badge badge-muted" style="margin-left:6px">${escapeHtml(r.category)}</span>` : ''}</div>
     </div>
     <div class="detail-block">
