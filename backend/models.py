@@ -24,6 +24,7 @@ class DBBuildResponse(BaseModel):
     status: str
     students: int
     records_per_area: dict[str, int]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class DBStatusResponse(BaseModel):
@@ -114,6 +115,10 @@ class InspectionSummary(BaseModel):
     batch_size: int
     total_records: int
     violations: int
+    # 아래 셋은 inspection_results 실제 행 기준 집계 (검토오류는 정상에 넣지 않는다)
+    normals: int = 0
+    errors: int = 0
+    results: int = 0
 
 
 class ResultRow(BaseModel):
@@ -127,6 +132,8 @@ class ResultRow(BaseModel):
     area: str
     record_id: int
     violation: bool
+    # 'violation' | 'normal' | 'error'(검토오류: 응답 누락·호출 실패로 점검하지 못함)
+    status: str = "normal"
     category: Optional[str] = None
     reason: Optional[str] = None
     evidence: Optional[str] = None
@@ -153,6 +160,7 @@ class ResultEvent(BaseModel):
     area: str
     record_id: int
     violation: bool
+    status: str = "normal"
     category: Optional[str] = None
     reason: Optional[str] = None
     evidence: Optional[str] = None
@@ -161,11 +169,18 @@ class ResultEvent(BaseModel):
 
 class DoneEvent(BaseModel):
     inspection_id: int
+    status: str = "done"  # done | partial | error | cancelled
     total_violations: int
     total_normal: int
+    total_errors: int = 0
+    not_processed: int = 0
+    message: Optional[str] = None
     duration_sec: float
 
 
 class ErrorEvent(BaseModel):
     message: str
+    kind: Optional[str] = None  # auth | model | quota | network | response | internal
+    fatal: bool = False
+    failed: int = 0
     detail: Optional[str] = None

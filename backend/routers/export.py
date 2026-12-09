@@ -11,7 +11,7 @@ from fastapi.responses import Response
 
 from backend.database import get_connection
 from backend.models import ResultRow
-from backend.services import export_service
+from backend.services import export_service, inspector
 
 
 logger = logging.getLogger(__name__)
@@ -21,7 +21,7 @@ router = APIRouter(prefix="/api", tags=["results"])
 @router.get("/results", response_model=list[ResultRow])
 def list_results(
     inspection_id: int = Query(...),
-    filter: Optional[str] = Query(None, description="all|violations|normals"),
+    filter: Optional[str] = Query(None, description="all|violations|normals|errors"),
 ) -> list[ResultRow]:
     sql = (
         "SELECT r.id, r.inspection_id, r.student_id, r.area, r.record_id, "
@@ -32,9 +32,11 @@ def list_results(
     )
     params: list = [inspection_id]
     if filter == "violations":
-        sql += " AND r.violation = 1"
+        sql += f" AND {inspector.SQL_IS_VIOLATION}"
     elif filter == "normals":
-        sql += " AND r.violation = 0"
+        sql += f" AND {inspector.SQL_IS_NORMAL}"
+    elif filter == "errors":
+        sql += f" AND {inspector.SQL_IS_ERROR}"
     sql += " ORDER BY r.violation DESC, s.grade, s.class_no, s.number, r.area"
 
     conn = get_connection()
@@ -51,7 +53,8 @@ def list_results(
                 number=r["number"],
                 area=r["area"],
                 record_id=r["record_id"],
-                violation=bool(r["violation"]),
+                violation=inspector.result_status(r["violation"], r["category"]) == "violation",
+                status=inspector.result_status(r["violation"], r["category"]),
                 category=r["category"],
                 reason=r["reason"],
                 evidence=r["evidence"],

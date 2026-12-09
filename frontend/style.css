@@ -449,6 +449,14 @@ select option { background: var(--surface); color: var(--text-1); }
 .db-build-hint.is-ok { color: var(--success); }
 .db-build-hint.is-error { color: var(--danger); }
 
+.db-build-warnings {
+  margin: var(--space-2) 0 0;
+  padding-left: 1.2em;
+  color: var(--warning);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
 .db-build-result {
   margin-top: var(--space-4);
   padding: var(--space-4);
@@ -610,6 +618,9 @@ select option { background: var(--surface); color: var(--text-1); }
   font-size: var(--text-sm);
 }
 
+/* hidden 속성은 .btn·.spinner 등의 display 지정보다 항상 우선한다 */
+[hidden] { display: none !important; }
+
 /* ==================== 13. 뱃지 ==================== */
 .badge {
   display: inline-block;
@@ -626,6 +637,7 @@ select option { background: var(--surface); color: var(--text-1); }
 .badge-empty     { background: var(--surface-2);       color: var(--text-3); }
 .badge-running   { background: var(--warning-subtle);  color: var(--warning); }
 .badge-muted     { background: var(--surface-2);       color: var(--text-2); }
+.badge-error     { background: var(--warning-subtle);  color: var(--warning); }
 
 /* ==================== 14. AI 점검 설정 ==================== */
 .config-card {
@@ -819,6 +831,18 @@ select option { background: var(--surface); color: var(--text-1); }
   border-radius: 3px;
 }
 .progress-fill.is-done { background: var(--success); }
+.progress-fill.is-warn { background: var(--warning); }
+
+.progress-alert {
+  margin-top: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  background: var(--warning-subtle);
+  color: var(--warning);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+}
+.progress-alert.is-fatal { background: var(--danger-subtle); color: var(--danger); }
 
 .progress-current {
   margin-top: var(--space-2);
@@ -869,6 +893,7 @@ select option { background: var(--surface); color: var(--text-1); }
   color: var(--text-2);
 }
 .summary-value.summary-violation { color: var(--danger); }
+.summary-value.summary-error { color: var(--warning); }
 
 /* ==================== 19. 모달 ==================== */
 .modal-overlay[hidden] { display: none; }

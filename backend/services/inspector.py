@@ -19,6 +19,33 @@ logger = logging.getLogger(__name__)
 # 점검 대상 영역 (교과성적은 본문이 없으므로 제외)
 INSPECTABLE_AREAS = ("subject_details", "creative_activities", "volunteer_activities", "behavior_opinion")
 
+# 점검하지 못한 레코드(응답 누락·호출 실패) 표시.
+# 스키마를 바꾸지 않기 위해 기존 violation 컬럼에 -1 을 넣고 category 를 '검토오류'로 둔다.
+# 예전 버전이 남긴 (violation=0, category='검토오류') 행도 같은 것으로 본다.
+ERROR_VIOLATION = -1
+ERROR_CATEGORY = "검토오류"
+# 이만큼 배치가 잇달아 실패하면(네트워크 단절 등) 남은 배치를 돌리지 않고 멈춘다.
+MAX_CONSECUTIVE_FAILURES = 3
+
+
+def result_status(violation: Any, category: Any) -> str:
+    """inspection_results 한 행의 판정: 'violation' | 'normal' | 'error'."""
+    try:
+        v = int(violation)
+    except (TypeError, ValueError):
+        return "error"
+    if v < 0 or category == ERROR_CATEGORY:
+        return "error"
+    return "violation" if v > 0 else "normal"
+
+
+# SQL 조건 (별칭 r = inspection_results)
+# category 가 NULL 이면 비교가 NULL 이 되어 NOT 이 행을 떨어뜨리므로 COALESCE 필수
+SQL_IS_ERROR = f"(r.violation < 0 OR COALESCE(r.category, '') = '{ERROR_CATEGORY}')"
+SQL_IS_VIOLATION = f"(r.violation > 0 AND NOT {SQL_IS_ERROR})"
+SQL_IS_NORMAL = f"(r.violation = 0 AND NOT {SQL_IS_ERROR})"
+
+
 AREA_TABLE = {
     "subject_details": "subject_details",
     "creative_activities": "creative_activities",
@@ -110,7 +137,7 @@ def _fetch_targets(
                         "class_no": row["class_no"],
                         "number": row["number"],
                         "area": area,
-                        "subject": row.get("subject"),
+                        "subject": row["subject"],
                         "content": content,
                     })
     finally:
@@ -202,6 +229,33 @@ def _mark_inspection_error(inspection_id: int) -> None:
         conn.close()
 
 
+def _error_row(inspection_id: int, item: dict[str, Any], reason: str, now_iso: str) -> tuple:
+    return (
+        inspection_id,
+        item["student_id"],
+        item["area"],
+        item["record_id"],
+        ERROR_VIOLATION,
+        ERROR_CATEGORY,
+        reason,
+        None,
+        None,
+        now_iso,
+    )
+
+
+def _event_base(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "student_id": item["student_id"],
+        "student_name": item["student_name"],
+        "grade": item["grade"],
+        "class_no": item["class_no"],
+        "number": item["number"],
+        "area": item["area"],
+        "record_id": item["record_id"],
+    }
+
+
 async def _run(
     inspection_id: int,
     api_key: str,
@@ -218,6 +272,9 @@ async def _run(
     processed = 0
     violations = 0
     normals = 0
+    errors = 0
+    consecutive_failures = 0
+    stop_reason: Optional[str] = None  # 중간에 멈춘 까닭 (사용자용 한국어)
 
     system_prompt = await asyncio.to_thread(_get_system_prompt)
 
@@ -258,15 +315,50 @@ async def _run(
                     records=batch,
                 )
             except Exception as e:
-                logger.exception("[inspector] 배치 호출 실패")
-                await _push(queue, "error", {
-                    "message": "배치 호출 실패",
-                    "detail": str(e),
-                })
-                # 실패 배치는 violation=null 로 기록하지 않고 건너뜀
+                err = gemini_service.classify_error(e)
+                logger.warning("[inspector] 점검 %s 배치 호출 실패(%s): %s",
+                               inspection_id, err.kind, err.detail or e)
+                now_iso = datetime.now().isoformat()
+                reason = f"점검하지 못함 — {err.message}"
+                await asyncio.to_thread(
+                    _insert_batch_results,
+                    [_error_row(inspection_id, item, reason, now_iso) for item in batch],
+                )
+                for item in batch:
+                    await _push(queue, "result", {
+                        **_event_base(item),
+                        "violation": False,
+                        "status": "error",
+                        "category": ERROR_CATEGORY,
+                        "reason": reason,
+                        "evidence": None,
+                        "suggested_text": None,
+                    })
+                errors += len(batch)
                 processed += len(batch)
+                consecutive_failures += 1
+                will_stop = err.fatal or consecutive_failures >= MAX_CONSECUTIVE_FAILURES
+                # 첫 실패부터 진행 화면에 바로 알린다.
+                await _push(queue, "error", {
+                    "message": err.message,
+                    "kind": err.kind,
+                    "fatal": will_stop,
+                    "failed": len(batch),
+                })
+                await _push(queue, "progress", {
+                    "processed": processed,
+                    "total": total,
+                    "errors": errors,
+                    "eta_sec": _eta(processed),
+                })
+                if will_stop:
+                    stop_reason = err.message if err.fatal else (
+                        f"{MAX_CONSECUTIVE_FAILURES}번 잇달아 실패해 점검을 멈췄습니다. {err.message}"
+                    )
+                    break
                 continue
 
+            consecutive_failures = 0
             # record_id → 결과 dict 매핑
             by_id: dict[int, dict[str, Any]] = {}
             for r in results:
@@ -283,37 +375,25 @@ async def _run(
             for item in batch:
                 rid = item["record_id"]
                 if rid not in by_id:
-                    # Gemini 응답에서 누락된 항목: 오류로 기록, 정상/위반 어느 쪽에도 포함하지 않음
-                    rows_to_insert.append((
-                        inspection_id,
-                        item["student_id"],
-                        item["area"],
-                        rid,
-                        0,
-                        "검토오류",
-                        "Gemini 응답에서 해당 항목 누락",
-                        None,
-                        None,
-                        now_iso,
-                    ))
+                    # Gemini 응답에서 누락된 항목: '검토오류'로 기록, 정상/위반 어느 쪽에도 포함하지 않음
+                    reason = "Gemini 응답에서 이 기록이 빠져 점검하지 못했습니다"
+                    rows_to_insert.append(_error_row(inspection_id, item, reason, now_iso))
+                    errors += 1
                     result_events.append({
-                        "student_id": item["student_id"],
-                        "student_name": item["student_name"],
-                        "grade": item["grade"],
-                        "class_no": item["class_no"],
-                        "number": item["number"],
-                        "area": item["area"],
-                        "record_id": rid,
+                        **_event_base(item),
                         "violation": False,
-                        "category": "검토오류",
-                        "reason": "Gemini 응답에서 해당 항목 누락",
+                        "status": "error",
+                        "category": ERROR_CATEGORY,
+                        "reason": reason,
                         "evidence": None,
                         "suggested_text": None,
                     })
                     continue
 
                 res = by_id[rid]
-                is_violation = bool(res.get("violation"))
+                raw_v = res.get("violation")
+                is_violation = raw_v is True or (isinstance(raw_v, str) and raw_v.strip().lower() == "true") \
+                    or (isinstance(raw_v, (int, float)) and not isinstance(raw_v, bool) and raw_v > 0)
                 category = res.get("category")
                 reason = res.get("reason")
                 evidence = res.get("evidence")
@@ -335,14 +415,9 @@ async def _run(
                 else:
                     normals += 1
                 result_events.append({
-                    "student_id": item["student_id"],
-                    "student_name": item["student_name"],
-                    "grade": item["grade"],
-                    "class_no": item["class_no"],
-                    "number": item["number"],
-                    "area": item["area"],
-                    "record_id": rid,
+                    **_event_base(item),
                     "violation": is_violation,
+                    "status": "violation" if is_violation else "normal",
                     "category": category,
                     "reason": reason,
                     "evidence": evidence,
@@ -360,30 +435,47 @@ async def _run(
             await _push(queue, "progress", {
                 "processed": processed,
                 "total": total,
+                "errors": errors,
                 "eta_sec": _eta(processed),
             })
 
         # 종료
         duration = time.time() - started
-        status = "cancelled" if cancel.is_set() else "done"
+        if cancel.is_set():
+            status = "cancelled"
+        elif (stop_reason or errors) and violations + normals == 0:
+            status = "error"  # 한 건도 점검하지 못함
+        elif stop_reason or errors:
+            status = "partial"  # 일부만 점검됨
+        else:
+            status = "done"
         await asyncio.to_thread(
             _finalize_inspection, inspection_id, status, violations, processed
         )
 
         await _push(queue, "done", {
             "inspection_id": inspection_id,
+            "status": status,
             "total_violations": violations,
             "total_normal": normals,
+            "total_errors": errors,
+            "not_processed": max(0, total - processed),
+            "message": stop_reason,
             "duration_sec": round(duration, 2),
         })
     except Exception as e:
         logger.exception("[inspector] 치명적 오류")
         await asyncio.to_thread(_mark_inspection_error, inspection_id)
-        await _push(queue, "error", {"message": "검사 중 오류", "detail": str(e)})
+        message = "점검 중 예기치 못한 오류가 발생해 멈췄습니다. 서버 로그(logs/app.log)를 확인해 주세요."
+        await _push(queue, "error", {"message": message, "kind": "internal", "fatal": True})
         await _push(queue, "done", {
             "inspection_id": inspection_id,
+            "status": "error",
             "total_violations": violations,
             "total_normal": normals,
+            "total_errors": errors,
+            "not_processed": max(0, total - processed),
+            "message": message,
             "duration_sec": round(time.time() - started, 2),
         })
     finally:
@@ -439,8 +531,8 @@ async def event_stream(inspection_id: int) -> AsyncIterator[bytes]:
     queue = state.get_queue(inspection_id)
     if queue is None:
         # 이미 종료되었거나 존재하지 않음 → 즉시 종료 이벤트
-        yield _format_sse("error", {"message": f"unknown inspection_id: {inspection_id}"})
-        yield _format_sse("done", {"inspection_id": inspection_id, "total_violations": 0, "total_normal": 0, "duration_sec": 0})
+        yield _format_sse("error", {"message": "이미 끝났거나 찾을 수 없는 점검입니다. 결과 확인 탭에서 확인해 주세요.", "fatal": True})
+        yield _format_sse("done", {"inspection_id": inspection_id, "status": "unknown", "total_violations": 0, "total_normal": 0, "total_errors": 0, "duration_sec": 0})
         return
 
     try:

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>생활기록부 점검</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-  <link rel="stylesheet" href="style.css?v=9">
+  <link rel="stylesheet" href="style.css?v=10">
   <script>
     (function(){
       var t = localStorage.getItem('theme');
@@ -244,6 +244,7 @@
           <div id="progress-fill" class="progress-fill" style="width:0%"></div>
         </div>
         <div id="progress-current" class="progress-current"></div>
+        <div id="progress-alert" class="progress-alert" role="alert" hidden></div>
       </div>
 
       <div class="live-results">
@@ -291,6 +292,7 @@
             <label class="radio-pill"><input type="radio" name="result-filter" value="all" checked><span>전체</span></label>
             <label class="radio-pill"><input type="radio" name="result-filter" value="violations"><span>위반만</span></label>
             <label class="radio-pill"><input type="radio" name="result-filter" value="normals"><span>정상만</span></label>
+            <label class="radio-pill"><input type="radio" name="result-filter" value="errors"><span>검토오류만</span></label>
           </div>
         </div>
         <div class="filter-actions">
@@ -307,6 +309,10 @@
         <div class="summary-item">
           <span class="summary-label">정상</span>
           <span class="summary-value" id="summary-normals">0</span>
+        </div>
+        <div class="summary-item">
+          <span class="summary-label">검토오류</span>
+          <span class="summary-value summary-error" id="summary-errors">0</span>
         </div>
         <div class="summary-item">
           <span class="summary-label">총 점검</span>
@@ -631,6 +637,6 @@
   <!-- 토스트 -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="app.js?v=9"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>

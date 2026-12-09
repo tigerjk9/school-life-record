@@ -33,8 +33,12 @@ async def gemini_connect(req: GeminiConnectRequest) -> GeminiConnectResponse:
     try:
         models = await gemini_service.connect_and_list_models(req.api_key.strip())
     except Exception as e:
-        logger.exception("[gemini/connect] 실패")
-        raise HTTPException(400, f"Gemini 연결 실패: {e}") from e
+        err = gemini_service.classify_error(e)
+        # 원문(영문·내부 주소 포함)은 로그에만 남긴다.
+        logger.warning("[gemini/connect] 실패(%s): %s", err.kind, err.detail or e)
+        raise HTTPException(400, f"Gemini 연결 실패: {err.message}") from e
+    if not models:
+        raise HTTPException(400, "Gemini 연결은 됐지만 이 키로 쓸 수 있는 점검용 모델이 없습니다.")
     state.set_api_key(req.api_key.strip())
     try:
         API_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -159,8 +163,12 @@ def list_inspections() -> list[InspectionSummary]:
     conn = get_connection()
     try:
         rows = conn.execute(
-            "SELECT id, started_at, completed_at, status, model, batch_size, "
-            "total_records, violations FROM inspections ORDER BY id DESC"
+            "SELECT i.id, i.started_at, i.completed_at, i.status, i.model, i.batch_size, "
+            "i.total_records, i.violations, "
+            f"(SELECT COUNT(*) FROM inspection_results r WHERE r.inspection_id=i.id AND {inspector.SQL_IS_VIOLATION}) AS n_viol, "
+            f"(SELECT COUNT(*) FROM inspection_results r WHERE r.inspection_id=i.id AND {inspector.SQL_IS_NORMAL}) AS n_norm, "
+            f"(SELECT COUNT(*) FROM inspection_results r WHERE r.inspection_id=i.id AND {inspector.SQL_IS_ERROR}) AS n_err "
+            "FROM inspections i ORDER BY i.id DESC"
         ).fetchall()
         return [
             InspectionSummary(
@@ -171,7 +179,10 @@ def list_inspections() -> list[InspectionSummary]:
                 model=r["model"],
                 batch_size=r["batch_size"],
                 total_records=r["total_records"],
-                violations=r["violations"],
+                violations=r["n_viol"],
+                normals=r["n_norm"],
+                errors=r["n_err"],
+                results=r["n_viol"] + r["n_norm"] + r["n_err"],
             )
             for r in rows
         ]
