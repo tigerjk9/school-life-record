@@ -24,6 +24,7 @@ class DBBuildResponse(BaseModel):
     status: str
     students: int
     records_per_area: dict[str, int]
+    warnings: list[str] = Field(default_factory=list)
 
 
 class DBStatusResponse(BaseModel):

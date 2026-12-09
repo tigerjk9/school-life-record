@@ -13,6 +13,20 @@ from backend.services import xls_parser
 logger = logging.getLogger(__name__)
 
 
+AREA_LABEL_KO = {
+    "subject_grades": "교과학습발달상황",
+    "subject_details": "세부능력및특기사항",
+    "creative_activities": "창의적체험활동",
+    "volunteer_activities": "봉사활동상황",
+    "behavior_opinion": "행동특성및종합의견",
+    "grade_history": "학년반이력",
+}
+
+
+def _label(area: str) -> str:
+    return AREA_LABEL_KO.get(area, area)
+
+
 def _lookup_student(conn, cache: dict, key: tuple[int, int, int, str]) -> int | None:
     """학생 ID 조회만 수행 (없으면 None — 새 학생 생성 안 함)."""
     if key in cache:
@@ -69,14 +83,39 @@ def build_db(file_id_to_path: dict[str, str]) -> dict[str, Any]:
             continue
         try:
             res = xls_parser.parse_area(area, path)
-            parsed[area] = res
-            if res.get("unmatched"):
-                warnings.append(f"{area}: 미매칭 컬럼 {res['unmatched']}")
-            if res.get("skipped"):
-                warnings.append(f"{area}: 학생 식별 불가로 {res['skipped']}행 건너뜀")
         except Exception as e:
+            # 영문 예외 원문은 로그에만 남기고, 화면에는 영역 이름으로 안내한다.
             logger.exception("[db_builder] %s 파싱 실패", area)
-            raise ValueError(f"{area} 파일 파싱 실패: {e}") from e
+            raise ValueError(
+                f"{_label(area)} 파일을 읽지 못했습니다 — "
+                "NEIS에서 받은 .xls/.xlsx 파일이 맞는지, 손상되지 않았는지 확인해 주세요."
+            ) from e
+        parsed[area] = res
+        label = _label(area)
+        ko = {"number": "번호", "name": "성명"}
+        missing = [k for k in ko if k not in res.get("mapping", {})]
+        if missing:
+            warnings.append(f"{label}: {'·'.join(ko[k] for k in missing)} 열을 찾지 못했습니다")
+        if res.get("unmatched"):
+            warnings.append(f"{label}: 인식하지 못한 열 {', '.join(map(str, res['unmatched']))}")
+        if res.get("skipped"):
+            warnings.append(f"{label}: 학년·반·번호·이름을 알 수 없는 {res['skipped']}행을 건너뜀")
+        if not res.get("rows"):
+            warnings.append(f"{label}: 읽어 온 학생 기록이 없습니다 (헤더 행·열 이름을 확인해 주세요)")
+
+    # 교과성적에서 학생을 한 명도 찾지 못하면 기존 DB 를 지우기 전에 거부한다.
+    sg_students = {
+        (r["grade"], r["class_no"], r["number"], r["name"])
+        for r in parsed[REQUIRED_AREA].get("rows", [])
+    }
+    if not sg_students:
+        logger.warning("[db_builder] 교과성적 학생 0명 — 구축 거부. parser warnings=%s",
+                       parsed[REQUIRED_AREA].get("warnings"))
+        raise ValueError(
+            "교과학습발달상황 파일에서 학생을 한 명도 찾지 못해 DB를 구축하지 않았습니다 "
+            "(기존 데이터는 그대로 남아 있습니다). "
+            "NEIS에서 받은 원본 파일인지, 번호·성명 열이 있는지 확인해 주세요."
+        )
 
     backup_db()
     init_db()
@@ -226,6 +265,11 @@ def build_db(file_id_to_path: dict[str, str]) -> dict[str, Any]:
             records_per_area["grade_history"] = len(payload)
 
     students_count = len(student_cache)
+    history_rows = len(parsed.get("grade_history", {}).get("rows", []))
+    if history_rows and not records_per_area.get("grade_history"):
+        warnings.append(
+            f"학년반이력: {history_rows}행을 읽었지만 교과성적의 학생과 맞는 행이 없어 저장하지 않았습니다"
+        )
     return {
         "status": "ok",
         "students": students_count,

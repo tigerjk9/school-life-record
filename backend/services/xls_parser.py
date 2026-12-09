@@ -22,9 +22,12 @@ COLUMN_MAPS: dict[str, list[str]] = {
     # NEIS XLS에서 '학년' 컬럼은 '기록학년(record_grade)'을 의미한다.
     # 현재 학년(current_grade)은 파일 상단 헤더 셀(예: "1학년 3반")에서 추출.
     "grade_year": ["학년", "학년도", "기록학년"],
+    # '학년도'(예: 2026)는 학년이 아니라 연도다. grade 보다 먼저 academic_year 가
+    # 가져가야 부분 일치로 grade 에 2026 이 들어가는 일(학년반이력 0건 적재)이 없다.
+    "academic_year": ["학년도", "연도"],
     # 현재 학년(current_grade)은 _extract_class_info로 fallback 처리되므로
     # 컬럼 매핑 시 grade는 grade_year와 동일하게 처리한다.
-    "grade": ["학년", "학년도"],
+    "grade": ["학년"],
     "class_no": ["반"],
     "number": ["번호", "번"],
     "name": ["성명", "이름"],
@@ -47,7 +50,6 @@ COLUMN_MAPS: dict[str, list[str]] = {
     "hours": ["시간", "이수시간", "활동시간"],
     "organization": ["기관명", "봉사기관명", "장소", "주관기관명"],
     "date": ["날짜", "봉사일", "일자", "기간"],
-    "academic_year": ["학년도", "연도"],
 }
 
 

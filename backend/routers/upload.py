@@ -96,7 +96,7 @@ async def build_database(req: DBBuildRequest) -> DBBuildResponse:
         raise HTTPException(400, str(e)) from e
     except Exception as e:
         logger.exception("[db/build] 실패")
-        raise HTTPException(500, f"DB 구축 실패: {e}") from e
+        raise HTTPException(500, "DB 구축 중 예기치 못한 오류가 발생했습니다. 서버 로그(logs/app.log)를 확인해 주세요.") from e
 
     # 성공 시 업로드된 임시 파일 정리 (실패해도 무시)
     for _area, path_str in file_id_to_path.items():
@@ -115,6 +115,7 @@ async def build_database(req: DBBuildRequest) -> DBBuildResponse:
         status=result["status"],
         students=result["students"],
         records_per_area=result["records_per_area"],
+        warnings=result.get("warnings", []),
     )
 
 
